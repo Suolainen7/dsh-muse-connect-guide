@@ -1,0 +1,11 @@
+node_modules/
+__pycache__/
+*.pyc
+*.log
+.env
+provider.json
+accounts.json
+thread-map.json
+bridge-profiles/
+venv/
+.venv/

@@ -1,0 +1,84 @@
+--- a/src/adapter.js
++++ b/src/adapter.js
+@@ -5,11 +5,26 @@
+ import { buildMusePrompt, textOf, userRequest } from './prompt.js';
+ import { toolsToCommands, decodeToolArguments, fitToolBudget, toolCatalogForPrompt } from './tool-schema.js';
+ import { MuseTurn } from './turn.js';
++import { audit, lookupThread, rememberThread } from './thread-map.js';
+ 
+ const FALLBACK_MODEL = Object.freeze({ id: 'auto/auto', provider: 'auto', model: 'auto', display_name: 'Auto', context_window_tokens: 350000 });
+ 
+ function modelName(displayName, model) {
+   return `${displayName} · ${model.display_name || model.id}`;
++}
++
++/**
++ * Stable per-conversation scope for the Muse thread map.
++ * A group id is used when DSH exposes one; otherwise the DSH session id of this
++ * conversation is the scope (the same id already keys a turn across tool steps,
++ * so it is stable for the whole group conversation).
++ */
++export function threadScope(opts) {
++  const group = opts?.groupId || opts?.session?.groupId || opts?.group?.groupId || opts?.group?.id || null;
++  if (typeof group === 'string' && group.trim()) return { key: 'group:' + group.trim(), source: 'groupId' };
++  const sid = opts?.sessionId || opts?.session?.id || null;
++  if (typeof sid === 'string' && sid.trim()) return { key: 'session:' + sid.trim(), source: 'sessionId' };
++  return { key: 'default', source: 'default' };
+ }
+ 
+ export function createMuseAdapter(config, { resolveAttachments, debug = (...args) => { if (process.env.MUSE_CONNECT_DEBUG === '1') console.error('[dsh-muse-connect]', ...args); } } = {}) {
+@@ -57,6 +72,15 @@
+     const key = opts?.sessionId || opts?.session?.id || 'default';
+     let state = turns.get(key);
+     const messages = Array.isArray(opts?.messages) ? opts.messages : [];
++    // The Muse thread this conversation is bound to (persisted per group/session).
++    const scope = threadScope(opts);
++    let mapped = null;
++    try { mapped = lookupThread(config.home, scope.key); } catch (error) {
++      audit(config.home, 'thread_map_unreadable', { key: scope.key, message: String(error?.message || error).slice(0, 200) });
++      throw error;
++    }
++    let mappedSession = mapped?.sessionId || null;
++    debug('thread_scope', { key: scope.key, source: scope.source, mapped: mappedSession, resumed: !state && !!mappedSession });
+     const hasPendingResult = state && messages.some(m => m?.role === 'tool' && state.turn.pending.has(m.toolCallId));
+     if (reading.has(key) || (state && !hasPendingResult)) {
+       if (!reading.has(key) && state && !hasPendingResult && (state.turn.closed || state.turn.finished || state.turn.error)) {
+@@ -69,6 +93,13 @@
+     const latest = messages.findLast(m => userRequest(m) || m?.role === 'assistant' || m?.role === 'tool');
+     const content = !state && latest?.role === 'user' && latest.content;
+     const blocks = Array.isArray(content) ? content.filter(b => b?.type === 'image') : [];
++    if (blocks.length && mappedSession) {
++      // The bridge only accepts images on a *new* Muse thread. Refuse instead of
++      // quietly opening a second thread for this group.
++      const error = new Error(`该群已绑定 Muse 旁聊 ${mappedSession}，而带图消息必须新开会话；本轮未发送、映射未改。如需发图，先删除 thread-map.json 中该群条目。`);
++      error.code = 'MUSE_THREAD_IMAGES_UNSUPPORTED';
++      throw error;
++    }
+     let images = [];
+     if (blocks.length) {
+       const pending = new AbortController();
+@@ -96,7 +127,23 @@
+       if (recoveryNote) prompt += `\n\n--- Recovery note ---\n${recoveryNote}`;
+       const node = hasTools && !plan ? { node_id: nodeId, display_name: nodeDisplayName, platform: 'windows', commands_v2: commands } : null;
+       const requested = input?.model && input.model !== 'muse' && input.model !== 'auto' ? input.model : null;
+-      return { turn: new MuseTurn(config, { prompt, images, node, model: requested, debug }), entries, planId, recoveries: 0 };
++      // Bind the group to the Muse thread as soon as the bridge reports it, so the
++      // next turn (and a restarted DSH) keeps talking to the same side conversation.
++      const onSession = (sid, info = {}) => {
++        if (mappedSession && sid !== mappedSession) {
++          audit(config.home, 'thread_mismatch_blocked', { key: scope.key, expected: mappedSession, got: sid });
++          return;
++        }
++        try { rememberThread(config.home, scope.key, sid, { source: scope.source }); }
++        catch (error) {
++          audit(config.home, 'thread_map_write_failed', { key: scope.key, message: String(error?.message || error).slice(0, 200) });
++          debug('thread_map_write_failed', { key: scope.key });
++          return;
++        }
++        if (!info.resumed) debug('thread_bound', { key: scope.key, source: scope.source });
++        mappedSession = sid;
++      };
++      return { turn: new MuseTurn(config, { prompt, images, node, model: requested, threadSessionId: mappedSession, onSession, debug }), entries, planId, recoveries: 0 };
+     };
+     if (!state) {
+       state = makeState(opts);

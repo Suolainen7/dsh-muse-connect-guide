@@ -1,0 +1,83 @@
+--- a/src/turn.js
++++ b/src/turn.js
+@@ -20,7 +20,7 @@
+ }
+ 
+ export class MuseTurn {
+-  constructor(config, { prompt, images = [], node = null, model = null, debug = () => {} }) {
++  constructor(config, { prompt, images = [], node = null, model = null, threadSessionId = null, onSession = null, debug = () => {} }) {
+     this.config = config;
+     this.budgets = turnBudgets(config);
+     this.progressKey = null;
+@@ -28,6 +28,11 @@
+     this.prompt = prompt;
+     this.images = images;
+     this.hasImages = images.length > 0;
++    // A mapped Muse thread (same DSH group -> same Muse side conversation). Only
++    // text turns may continue an existing thread; image turns need a new thread
++    // and are refused by the adapter instead of silently rebinding.
++    this.threadSessionId = threadSessionId || null;
++    this.onSession = onSession;
+     this.node = node;
+     this.model = model;
+     this.debug = (event, fields) => debug(event, fields && JSON.parse(JSON.stringify(fields,
+@@ -127,13 +132,15 @@
+   }
+ 
+   start() {
+-    this.debug('turn_start', { nodeId: this.node?.node_id || null });
++    this.debug('turn_start', { nodeId: this.node?.node_id || null, thread: this.threadSessionId ? 'mapped' : 'new' });
+     const { queueTimeoutMs, idleTimeoutMs, requestTimeoutMs } = this.budgets;
+     const queueEnd = performance.now() + queueTimeoutMs;
+     this._arm('queue', queueTimeoutMs);
+     (async () => {
+       try {
+         const body = { prompt: this.prompt, ...(this.images.length ? { images: this.images } : {}), client_id: this.clientId, first_token_timeout: Math.ceil(idleTimeoutMs / 1000), idle_timeout: Math.ceil(idleTimeoutMs / 1000), timeout: Math.ceil(requestTimeoutMs / 1000), settle_timeout: 20 };
++        // Continue the group's mapped Muse thread instead of opening a new one.
++        if (this.threadSessionId && !this.images.length) body.session_id = this.threadSessionId;
+         // Structured steps are independent requests. Ask the bundled bridge to
+         // release the account immediately instead of holding its native grace
+         // window for a follow-up device turn that will never arrive.
+@@ -163,6 +170,17 @@
+           // the POST is safe; every other error is surfaced without resending.
+           let parsed = null; try { parsed = JSON.parse(detail); } catch {}
+           const retryAfter = Number(parsed?.retry_after_s);
++          // A mapped group thread that the bridge cannot confirm must stop here:
++          // never fall back to a fresh Muse thread silently.
++          if (this.threadSessionId && ['state_unknown', 'thread_mismatch', 'thread_unavailable', 'thread_busy'].includes(parsed?.error)) {
++            const busy = parsed.error === 'thread_busy';
++            const error = new Error(`Muse 旁聊沿用失败（${parsed.error}）：${String(parsed.message || '').slice(0, 200)}`
++              + (busy
++                ? '。该旁聊仍在生成，请稍后重试；本轮未发送内容。'
++                : `。本群绑定的旁聊 ${this.threadSessionId} 未改绑、本轮未发送；如需重建，删除 thread-map.json 中该条目后重发。`));
++            error.code = busy ? 'MUSE_THREAD_BUSY' : 'MUSE_THREAD_UNAVAILABLE';
++            throw error;
++          }
+           const retryDelayMs = Number.isFinite(retryAfter) ? Math.ceil(retryAfter * 1000) + 250 : Infinity;
+           // Only a rejected, unaccepted POST can be retried. Do not spend the active turn budget.
+           if (res.status === 503 && parsed?.error === 'account_busy' && retryAfter > 0 && retryAfter <= 60) {
+@@ -192,7 +210,9 @@
+             if (data.session_id && !this.sessionId) {
+               this.sessionId = data.session_id;
+               this._progress();
+-              this.debug('session_ready');
++              this.debug('session_ready', { resumed: data.session_id === this.threadSessionId });
++              // Hand the thread id to the adapter so the group binding can be persisted.
++              try { this.onSession?.(data.session_id, { resumed: data.session_id === this.threadSessionId }); } catch {}
+             }
+           }
+           else if (type === 'invoke') {
+@@ -237,6 +257,13 @@
+           else if (type === 'done') {
+             if (this.receipts.size || this.pending.size) {
+               this._fail(new Error('Muse ended with missing tool receipts. Check tool effects before retrying.'));
++              return;
++            }
++            if (this.threadSessionId && this.sessionId && this.sessionId !== this.threadSessionId) {
++              // A mapped group must never drift to another Muse thread behind the user's back.
++              const error = new Error(`Muse 旁聊被改绑：请求沿用 ${this.threadSessionId}，实际落在 ${this.sessionId}。已停止，映射未改。`);
++              error.code = 'MUSE_THREAD_MISMATCH';
++              this._fail(error);
+               return;
+             }
+             this.status = data.status || null;

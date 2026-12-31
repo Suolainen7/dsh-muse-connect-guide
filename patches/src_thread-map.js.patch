@@ -1,0 +1,112 @@
+--- /dev/null
++++ b/src/thread-map.js
+@@ -0,0 +1,109 @@
++// Persistent group/session -> Muse thread map.
++// One DSH group (or session) always talks to the same Muse thread; different keys never mix.
++// Only thread ids and timestamps are stored: no credentials, no message text.
++import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync, appendFileSync } from 'node:fs';
++import { join } from 'node:path';
++
++const SCHEMA = 'dsh-muse-connect/thread-map/v1';
++const MAX_ENTRIES = 200;
++const AUDIT_MAX_BYTES = 512 * 1024;
++
++export function threadMapPath(home) {
++  return join(home, 'thread-map.json');
++}
++
++export function auditPath(home) {
++  return join(home, 'thread-map.log');
++}
++
++function blank() {
++  return { schema: SCHEMA, threads: {} };
++}
++
++function readDoc(home) {
++  const file = threadMapPath(home);
++  if (!existsSync(file)) return blank();
++  try {
++    const doc = JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
++    if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return blank();
++    const threads = doc.threads && typeof doc.threads === 'object' && !Array.isArray(doc.threads) ? doc.threads : {};
++    return { ...doc, schema: doc.schema || SCHEMA, threads };
++  } catch {
++    // A corrupt map must not silently forget bindings; surface it instead of rewriting.
++    const error = new Error(`dsh-muse-connect: thread map cannot be parsed (${file})`);
++    error.code = 'MUSE_THREAD_MAP_INVALID';
++    throw error;
++  }
++}
++
++function prune(threads) {
++  const entries = Object.entries(threads);
++  if (entries.length <= MAX_ENTRIES) return threads;
++  entries.sort((a, b) => String(b[1]?.updatedAt || '').localeCompare(String(a[1]?.updatedAt || '')));
++  return Object.fromEntries(entries.slice(0, MAX_ENTRIES));
++}
++
++function writeDoc(home, doc) {
++  mkdirSync(home, { recursive: true });
++  const file = threadMapPath(home);
++  const next = { ...doc, schema: doc.schema || SCHEMA, threads: prune(doc.threads || {}), updatedAt: new Date().toISOString() };
++  const tmp = `${file}.${process.pid}.tmp`;
++  writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n', { mode: 0o600, flush: true });
++  renameSync(tmp, file);
++  return next;
++}
++
++export function audit(home, event, fields = {}) {
++  try {
++    const file = auditPath(home);
++    if (existsSync(file) && statSync(file).size > AUDIT_MAX_BYTES) return;
++    appendFileSync(file, JSON.stringify({ at: new Date().toISOString(), event, ...fields }) + '\n', { mode: 0o600 });
++  } catch {}
++}
++
++/** -> { sessionId, updatedAt, hits } | null */
++export function lookupThread(home, key) {
++  if (!key) return null;
++  const doc = readDoc(home);
++  const entry = doc.threads[key];
++  if (!entry || typeof entry.sessionId !== 'string' || !entry.sessionId) return null;
++  return entry;
++}
++
++/** Persist the Muse thread id for a key. Keeps every other key untouched. */
++export function rememberThread(home, key, sessionId, meta = {}) {
++  if (!key || typeof sessionId !== 'string' || !sessionId) return null;
++  const doc = readDoc(home);
++  const previous = doc.threads[key];
++  const reused = previous?.sessionId === sessionId;
++  doc.threads[key] = {
++    sessionId,
++    updatedAt: new Date().toISOString(),
++    hits: reused ? Number(previous?.hits || 0) + 1 : 1,
++    ...(meta.source ? { source: meta.source } : {}),
++  };
++  const next = writeDoc(home, doc);
++  audit(home, reused ? 'thread_reused' : 'thread_bound', { key, sessionId, source: meta.source || null });
++  return next.threads[key];
++}
++
++/** Drop one binding (operator action: rebuild the group's thread). Keeps the rest. */
++export function forgetThread(home, key) {
++  const doc = readDoc(home);
++  if (!doc.threads[key]) return false;
++  delete doc.threads[key];
++  writeDoc(home, doc);
++  audit(home, 'thread_forgot', { key });
++  return true;
++}
++
++export function threadMapSummary(home) {
++  try {
++    const doc = readDoc(home);
++    return { path: threadMapPath(home), schema: doc.schema, keys: Object.keys(doc.threads).length, threads: doc.threads };
++  } catch (error) {
++    return { path: threadMapPath(home), error: String(error?.message || error) };
++  }
++}
++
++export { SCHEMA as THREAD_MAP_SCHEMA, MAX_ENTRIES as THREAD_MAP_MAX_ENTRIES };

@@ -1,0 +1,330 @@
+--- a/vendor/bridge/muse2api/engine.py
++++ b/vendor/bridge/muse2api/engine.py
+@@ -1117,6 +1117,58 @@
+         except Exception:
+             pass
+ 
++    def _prepare_resume_thread(self, session_id: str):
++        """复用一个已绑定的 thread（同一群沿用同一旁聊）：只清理残留弹窗并确认空闲，绝不跳 /thread/new。
++
++        若页面没有真正停在该 thread 上（导航失败、被 ensure_page 重开成新会话、thread 已被删），
++        直接抛错停下：不静默改绑到新会话，也不落到别的 thread。
++        """
++        if not self.page:
++            err = MuseGenerationError("thread_unavailable: 没有可复用的页面，未发送内容")
++            err.code = "thread_unavailable"
++            raise err
++        expected = f"/thread/{session_id}"
++        path = ""
++        t_end = time.time() + 8.0
++        while time.time() < t_end:
++            try:
++                path = (self.page.js("location.pathname") or "").strip()
++            except Exception:
++                path = ""
++            if path == expected or path.rstrip("/") == expected:
++                break
++            time.sleep(0.2)
++        if not (path == expected or path.rstrip("/") == expected):
++            err = MuseGenerationError(
++                "thread_mismatch: 复用 Muse 旁聊 %s 时页面停在 %s，未发送内容，也未改绑到新会话"
++                % (session_id, path or "未知路径"))
++            err.code = "thread_mismatch"
++            raise err
++        try:
++            self.page.js("""(function(){
++                var d = document.querySelector('[role="dialog"]');
++                if (d && d.querySelector('video')) {
++                    var c = d.querySelector('button[aria-label*="close" i], button[aria-label*="关闭"], [data-testid*="close" i]');
++                    if (c) c.click();
++                    else {
++                        var t = document.activeElement || document.body;
++                        t.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', code:'Escape', keyCode:27, which:27, bubbles:true, cancelable:true}));
++                    }
++                }
++            })()""")
++            busy = self.page.js("""(function(){
++                return !!(document.querySelector('[data-testid="hatch-composer-stop-button"]')
++                    || document.querySelector('button[aria-label*="Stop" i]')
++                    || document.querySelector('button[aria-label*="停止"]'));
++            })()""")
++        except Exception:
++            busy = False
++        if busy:
++            err = MuseGenerationError("thread_busy: 复用的 Muse 旁聊 %s 仍在生成，未发送内容" % session_id)
++            err.code = "thread_busy"
++            raise err
++        log.info("复用 Muse thread %s：跳过 /thread/new，页面已停在该旁聊", session_id)
++
+     # Set by the app: persist cookies that muse.ai rotated during an engine-side renewal.
+     cookie_sink = None
+ 
+@@ -2164,17 +2216,66 @@
+             pass
+         return 0, "", False
+ 
++    def _poll_chat_state(self) -> dict:
++        """一帧 DOM 快照：助手气泡数(cnt)、气泡总数(total)、最后一个助手气泡文本(txt)、停止按钮(stop)。
++
++        采样失败返回空文本，调用方据此跳过该帧（不当作"文本静止"的证据）。
++        """
++        try:
++            raw = self.page.js(self._POLL_CHAT_JS)
++            if raw:
++                d = json.loads(raw)
++                return {
++                    "cnt": int(d.get("cnt") or 0),
++                    "total": int(d.get("total") or 0),
++                    "txt": (d.get("txt") or "").strip(),
++                    "stop": bool(d.get("stop")),
++                }
++        except Exception:
++            pass
++        return {"cnt": 0, "total": 0, "txt": "", "stop": False}
++
++    @staticmethod
++    def _diff_chat_text(sent: str, cur: str) -> tuple[str, str]:
++        """把当前气泡文本与"已发送文本"做安全 diff。
++
++        返回 (delta, mode)，mode 取值：
++          same    —— 无变化
++          append  —— 纯追加，delta 为新尾巴（正常路径）
++          regress —— DOM 短暂回退/变短，delta 为空，保留已发出的最长前缀，绝不重发旧文本
++          rewrite —— 中段被改写（重排/替换），调用方按"不丢内容优先"决定是否补发
++        """
++        if cur == sent:
++            return "", "same"
++        if cur.startswith(sent):
++            return cur[len(sent):], "append"
++        if sent.startswith(cur):
++            return "", "regress"
++        n = min(len(sent), len(cur))
++        i = 0
++        while i < n and sent[i] == cur[i]:
++            i += 1
++        return cur[i:], "rewrite"
++
+     def chat_stream(self, cookies: dict, prompt: str, expires: dict | None = None,
+                     timeout: int | None = None, account_id: str | None = None,
+-                    stop_event=None, reference_images: list[str] | None = None):
++                    stop_event=None, reference_images: list[str] | None = None,
++                    resume_session_id: str | None = None):
+         """发一条消息，流式 yield 增量文本。
+ 
+         reference_images 非空时先把图片附件传进输入框（复用生图的参考素材管线），
+         回复结束/中断后清理临时文件；纯文本调用保持原路径、零额外开销。
++
++        resume_session_id 非空表示"复用一个已绑定的 Muse thread"（同一群沿用同一旁聊）：
++        此时绝不跳 /thread/new，并且必须确认页面真的停在该 thread 上，
++        否则直接报错停下，不静默换新会话。
+         """
+         timeout = int(timeout or getattr(self.cfg, "chat_timeout", 300))
+         self.ensure_page(cookies, expires, account_id=account_id)
+-        self.reset_thread(for_chat=True)
++        if resume_session_id:
++            self._prepare_resume_thread(resume_session_id)
++        else:
++            self.reset_thread(for_chat=True)
+         refs = list(reference_images or [])
+         upload = self._attach_images(refs) if refs else None
+         try:
+@@ -2183,28 +2284,75 @@
+             if upload:
+                 shutil.rmtree(upload["dir"], ignore_errors=True)
+ 
++    # 生成期 DOM 采样间隔（秒）：约 300ms 一帧，让增量在页面上出现后很快就能发出去。
++    _CHAT_POLL_INTERVAL = 0.3
++    # 完成判定所需的"文本/气泡计数连续稳定"时长（秒，实测单调时钟，不按轮询次数换算）。
++    _CHAT_STABLE_SECONDS = 5.0
++
+     def _chat_stream_turn(self, prompt: str, timeout: int, stop_event):
+-        base_agent, base_text, _ = self._poll_chat()
++        base_state = self._poll_chat_state()
++        base_agent, base_text = base_state["cnt"], base_state["txt"]
+         if stop_event is not None and stop_event.is_set():
+             return
+         self._send(prompt)
+ 
+-        t_sent = time.time()
++        t_sent = time.monotonic()
+         deadline = t_sent + timeout
+         # pi-native: gateway events / device calls count as liveness so a long tool turn
+         # whose visible text arrives later is not cut off by the ordinary 40s first-byte bound.
+-        ftt = float(getattr(self._ensure_local(), 'first_token_timeout', 40.0))
+-        idle = float(getattr(self._ensure_local(), 'idle_timeout', 0) or 0) or None
+-        activity_fn = getattr(self._ensure_local(), 'activity_fn', None)
++        local = self._ensure_local()
++        ftt = float(getattr(local, 'first_token_timeout', 40.0))
++        idle = float(getattr(local, 'idle_timeout', 0) or 0) or None
++        activity_fn = getattr(local, 'activity_fn', None)
+         def alive_since(t0):
+             a = activity_fn() if activity_fn else 0
+             return max(t0, a or 0)
+-        sent, last, stable = "", None, 0
+-        bubble = None
+-
+-        # 1. 等待助手生成并开始吐字（高频 60ms 采样，捕获到首批增量文字瞬间 yield 出去）
++
++        poll = self._CHAT_POLL_INTERVAL
++        stable_need = self._CHAT_STABLE_SECONDS
++
++        sent = ""            # 已发出的最长前缀：只增不减，DOM 回退时也不会重发
++        last_seen = ""       # 上一帧观察到的气泡文本（用于判断"有没有变化"）
++        cnt_now, total_now = base_agent, base_state["total"]
++        text_anchor = t_sent        # 文本最后一次变化的单调时间
++        cnt_anchor = t_sent         # 气泡计数（cnt/total）最后一次变化的单调时间
++        stop_gone_at = None         # 停止按钮消失的单调时间
++        deltas = 0
++        rewrites = 0
++        t_first_delta = None
++
++        def absorb(state: dict) -> tuple[str, str]:
++            """并入一帧 DOM 快照：返回 (delta, mode)，并推进稳定计时锚点。
++
++            任何真实变化（气泡文本变了、cnt/total 变了）都会把对应锚点推到当前时刻，
++            因此"稳定"永远是实测时间，而不是轮询次数。
++            """
++            nonlocal sent, last_seen, cnt_now, total_now, text_anchor, cnt_anchor, rewrites
++            cnt, total, cur = state["cnt"], state["total"], state["txt"]
++            if (cnt, total) != (cnt_now, total_now):
++                cnt_now, total_now = cnt, total
++                cnt_anchor = time.monotonic()
++            if cur and cur != last_seen:
++                last_seen = cur
++                text_anchor = time.monotonic()
++            if not cur:
++                return "", "same"
++            delta, mode = self._diff_chat_text(sent, cur)
++            if mode == "append":
++                sent = cur
++            elif mode == "regress":
++                log.debug("聊天气泡短暂回退（已发 %d 字 / 当前 %d 字）：保持已发前缀，不重发旧文本",
++                          len(sent), len(cur))
++            elif mode == "rewrite":
++                rewrites += 1
++                log.warning("聊天气泡文本中段被改写（已发 %d 字 / 当前 %d 字，补发尾部 %d 字）",
++                            len(sent), len(cur), len(delta))
++                sent = cur
++            return delta, mode
++
++        # 1. 等首字（同样 300ms 一帧），拿到第一批增量立刻 yield 出去
+         while True:
+-            now = time.time()
++            now = time.monotonic()
+             if now >= deadline:
+                 raise MuseTimeoutError("等待助手回复超时", "turn_timeout", "first_byte", timeout, now - t_sent)
+             if now - alive_since(t_sent) >= ftt:
+@@ -2212,10 +2360,15 @@
+                                        now - alive_since(t_sent))
+             if stop_event is not None and stop_event.is_set():
+                 return
+-            time.sleep(0.06)
+-            cnt, cur, has_stop = self._poll_chat()
+-            if not cur or (cnt <= base_agent and cur == base_text):
+-                if time.time() - t_sent > 14.0 and not activity_fn:
++            time.sleep(poll)
++            state = self._poll_chat_state()
++            if state["stop"]:
++                stop_gone_at = None
++            elif stop_gone_at is None:
++                stop_gone_at = time.monotonic()
++            cur = state["txt"]
++            if not cur or (state["cnt"] <= base_agent and cur == base_text):
++                if time.monotonic() - t_sent > 14.0 and not activity_fn:
+                     try:
+                         tail = self.page.js("document.body.innerText.slice(-500)") or ""
+                     except Exception:
+@@ -2223,52 +2376,55 @@
+                     if "Still sending" in tail or "Connecting..." in tail:
+                         raise MuseGenerationError("云端 VM 连接超时 (Still sending)")
+                 continue
+-
+-            delta = cur[len(sent):] if cur.startswith(sent) else cur
++            delta, _mode = absorb(state)
+             if delta:
+-                sent = cur
++                deltas += 1
++                t_first_delta = time.monotonic()
+                 yield delta
+-                last = cur
+-                bubble = cnt
+                 break
+ 
+-        # 2. 持续捕获增量文本
+-        t_chunk = time.time()
+-        while time.time() < deadline:
+-            if idle and time.time() - alive_since(t_chunk) >= idle:
++        # 2. 持续抓增量；完成判定与增量解耦，只认"停止按钮消失 + 文本稳定≥5s + 气泡计数对上"
++        t_chunk = time.monotonic()
++        while True:
++            now = time.monotonic()
++            if now >= deadline:
++                raise MuseTimeoutError("等待助手回复超时", "turn_timeout", "streaming", timeout, now - t_sent,
++                                       len(sent.encode()))
++            if idle and now - alive_since(t_chunk) >= idle:
+                 raise MuseTimeoutError("等待助手回复超时", "idle_timeout", "streaming", idle,
+-                                       time.time() - alive_since(t_chunk), len(sent.encode()))
++                                       now - alive_since(t_chunk), len(sent.encode()))
+             if stop_event is not None and stop_event.is_set():
+                 return
+-            time.sleep(0.06)
+-            cnt, cur, has_stop = self._poll_chat()
+-            if not cur:
++            time.sleep(poll)
++            state = self._poll_chat_state()
++            if state["stop"]:
++                stop_gone_at = None
++            elif stop_gone_at is None:
++                stop_gone_at = time.monotonic()
++            delta, _mode = absorb(state)
++            if delta:
++                deltas += 1
++                t_chunk = time.monotonic()
++                yield delta
++
++            # 完成判定（增量只负责显示，不参与判定）：
++            #   (a) 停止按钮已消失；(b) 文本连续稳定 >= 5s；(c) 本次新助手气泡已出现且计数在稳定窗口内未变。
++            if not sent or state["stop"] or stop_gone_at is None:
+                 continue
+-
+-            if cur != last:
+-                # The same DOM bubble can temporarily shrink during a rerender.
+-                # Keep the longest emitted prefix so its return cannot replay text.
+-                if cnt == bubble and sent.startswith(cur):
+-                    last, stable = cur, 0
+-                    continue
+-                bubble = cnt
+-                delta = cur[len(sent):] if cur.startswith(sent) else cur
+-                if delta:
+-                    sent = cur
+-                    t_chunk = time.time()
+-                    yield delta
+-                last, stable = cur, 0
+-            else:
+-                stable += 1
+-                # Stop 按钮消失说明前端生成结束；放宽至连续 10 次（约 0.6s）消抖，避免多气泡切换瞬间误断流 (#85)
+-                if not has_stop and stable >= 10:
+-                    return
+-                # Stop 按钮仍在时助手可能处于后台检索/多阶段思考，允许等待至 stable >= 1500（约 90s，总时长仍受 deadline 约束）(#85)
+-                if has_stop and stable >= 1500:
+-                    return
+-
+-        raise MuseTimeoutError("等待助手回复超时", "turn_timeout", "streaming", timeout, time.time() - t_sent,
+-                               len(sent.encode()))
++            ref = time.monotonic()
++            text_stable = ref - text_anchor
++            cnt_stable = ref - cnt_anchor
++            if text_stable < stable_need or cnt_stable < stable_need:
++                continue
++            if cnt_now <= base_agent:
++                continue
++            log.info(
++                "聊天回合完成：文本 %d 字 / %d 个增量 / 改写 %d 次；文本稳定 %.1fs、计数稳定 %.1fs（气泡 %d→%d，总数 %d）；"
++                "停钮消失 %.1fs；首字 +%.1fs；总计 %.1fs",
++                len(sent), deltas, rewrites, text_stable, cnt_stable, base_agent, cnt_now, total_now,
++                ref - stop_gone_at, (t_first_delta - t_sent) if t_first_delta else -1.0, ref - t_sent,
++            )
++            return
+ 
+     def chat(self, cookies: dict, prompt: str, expires: dict | None = None,
+              timeout: int | None = None, account_id: str | None = None) -> str:

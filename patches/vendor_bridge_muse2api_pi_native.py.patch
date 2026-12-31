@@ -1,0 +1,51 @@
+--- a/vendor/bridge/muse2api/pi_native.py
++++ b/vendor/bridge/muse2api/pi_native.py
+@@ -36,7 +36,7 @@
+ 
+ from pi_host import Registry, ThreadHost, sse_from_host, start_or_busy
+ from pi_media import finish_reply
+-from engine import _sniff_mime
++from engine import _sniff_mime, MuseGenerationError
+ import base64
+ 
+ 
+@@ -643,6 +643,7 @@
+         def __init__(self, body, TO, acc):
+             self.body, self.TO, self.acc = body, TO, acc
+             self.node = body.get("node")
++            self.resume_sid = body.get("session_id") or None   # 复用已绑定的 Muse thread
+             self.page = None; self.ctx_id = None; self.prev_model = None
+             self.state = {"goal_seen": False, "goal_done": False, "last_ev": time.time(), "events": 0,
+                           "bytes": 0, "last_invoke": None, "last_result": None}
+@@ -693,6 +694,22 @@
+                 page.send("Page.navigate", {"url": f"https://muse.ai/thread/{sid}"})
+                 time.sleep(1.0)
+                 engine._wait_ws_ready(page, timeout=self.TO["connect"])
++                # 复用旁聊必须真的落在这个 thread 上：否则停下报错，不静默换新会话。
++                want = f"/thread/{sid}"
++                cur = ""
++                t_end = time.monotonic() + 8.0
++                while time.monotonic() < t_end:
++                    try:
++                        cur = (page.js("location.pathname") or "").strip()
++                    except Exception:
++                        cur = ""
++                    if cur == want or cur.rstrip("/") == want:
++                        break
++                    time.sleep(0.2)
++                if not (cur == want or cur.rstrip("/") == want):
++                    raise MuseGenerationError(
++                        f"thread_mismatch: 导航到 {want} 后页面停在 {cur or '未知路径'}；"
++                        "未发送任何内容，也未改绑到新会话")
+             if not wait_gateway(page, timeout=self.TO["connect"]):
+                 host.emit({"type": "warning", "message": f"Muse gateway not ready after {self.TO['connect']:.0f}s (connect timeout); continuing"})
+             page.js(TAP_JS)
+@@ -830,7 +847,7 @@
+             try:
+                 for chunk in engine.chat_stream(self.cookies, prompt, self.exp, int(self.TO["turn"]),
+                                                 account_id=self.acc["id"], stop_event=host.stop_stream,
+-                                                reference_images=refs):
++                                                reference_images=refs, resume_session_id=self.resume_sid):
+                     self.state["bytes"] += len(chunk.encode())
+                     yield chunk
+             finally:
